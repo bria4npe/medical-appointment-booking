@@ -1,0 +1,257 @@
+service: medical-appointment-booking
+
+frameworkVersion: "4"
+
+provider:
+  name: aws
+  runtime: nodejs24.x
+  region: us-east-1
+  stage: ${opt:stage, 'dev'}
+  environment:
+    SCHEDULES_TABLE: ${self:custom.schedulesTable}
+    SNS_TOPIC_ARN: !Ref AppointmentTopic
+    EVENT_BUS_NAME: default
+    DB_SECRET_ARN: ${env:DB_SECRET_ARN}
+  iam:
+    role:
+      statements:
+        - Effect: Allow
+          Action:
+            - dynamodb:PutItem
+            - dynamodb:GetItem
+            - dynamodb:UpdateItem
+            - dynamodb:Query
+          Resource:
+            - !GetAtt SchedulesTable.Arn
+        - Effect: Allow
+          Action:
+            - sns:Publish
+          Resource:
+            - !Ref AppointmentTopic
+        - Effect: Allow
+          Action:
+            - events:PutEvents
+          Resource:
+            - !Sub "arn:aws:events:${aws:region}:${aws:accountId}:event-bus/default"
+        - Effect: Allow
+          Action:
+            - secretsmanager:GetSecretValue
+          Resource:
+            - ${env:DB_SECRET_ARN}
+
+custom:
+  schedulesTable: schedules-${self:provider.stage}
+
+build:
+  esbuild:
+    bundle: true
+    minify: false
+    sourcemap: true
+
+plugins:
+  - serverless-offline
+
+functions:
+  healthCheck:
+    handler: src/handlers/health-check.handler
+    events:
+      - httpApi:
+          path: /health
+          method: get
+
+  docs:
+    handler: src/handlers/docs.handler
+    events:
+      - httpApi:
+          path: /docs
+          method: get
+
+  docsSpec:
+    handler: src/handlers/docs-spec.handler
+    events:
+      - httpApi:
+          path: /docs/openapi.json
+          method: get
+
+  createSchedule:
+    handler: src/handlers/create-schedule.handler
+    events:
+      - httpApi:
+          path: /schedules
+          method: post
+
+  createAppointment:
+    handler: src/handlers/create-appointment.handler
+    events:
+      - httpApi:
+          path: /appointments
+          method: post
+
+  listAppointments:
+    handler: src/handlers/list-appointments.handler
+    events:
+      - httpApi:
+          path: /appointments/{insuredId}
+          method: get
+
+  appointmentPe:
+    handler: src/handlers/process-appointment-pe.handler
+    environment:
+      SQL_TABLE_NAME: appointments_pe
+    events:
+      - sqs:
+          arn: !GetAtt SqsPe.Arn
+          batchSize: 1
+
+  appointmentCl:
+    handler: src/handlers/process-appointment-cl.handler
+    environment:
+      SQL_TABLE_NAME: appointments_cl
+    events:
+      - sqs:
+          arn: !GetAtt SqsCl.Arn
+          batchSize: 1
+
+  confirmAppointment:
+    handler: src/handlers/confirm-appointment.handler
+    events:
+      - sqs:
+          arn: !GetAtt SqsConfirmation.Arn
+          batchSize: 1
+
+resources:
+  Resources:
+    # ------------------------------------------------------------------
+    # DynamoDB
+    # ------------------------------------------------------------------
+    SchedulesTable:
+      Type: AWS::DynamoDB::Table
+      DeletionPolicy: Retain
+      UpdateReplacePolicy: Retain
+      Properties:
+        TableName: ${self:custom.schedulesTable}
+        BillingMode: PAY_PER_REQUEST
+        AttributeDefinitions:
+          - AttributeName: scheduleId
+            AttributeType: N
+        KeySchema:
+          - AttributeName: scheduleId
+            KeyType: HASH
+
+    # ------------------------------------------------------------------
+    # SNS
+    # ------------------------------------------------------------------
+    AppointmentTopic:
+      Type: AWS::SNS::Topic
+      Properties:
+        TopicName: appointment-topic-${self:provider.stage}
+
+    # ------------------------------------------------------------------
+    # SQS
+    # ------------------------------------------------------------------
+    SqsPe:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: SQS_PE-${self:provider.stage}
+
+    SqsCl:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: SQS_CL-${self:provider.stage}
+
+    SqsConfirmation:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: SQS_confirmation-${self:provider.stage}
+
+    SqsPePolicy:
+      Type: AWS::SQS::QueuePolicy
+      Properties:
+        Queues:
+          - !Ref SqsPe
+        PolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Principal:
+                Service: sns.amazonaws.com
+              Action: sqs:SendMessage
+              Resource: !GetAtt SqsPe.Arn
+              Condition:
+                ArnEquals:
+                  aws:SourceArn: !Ref AppointmentTopic
+
+    SqsClPolicy:
+      Type: AWS::SQS::QueuePolicy
+      Properties:
+        Queues:
+          - !Ref SqsCl
+        PolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Principal:
+                Service: sns.amazonaws.com
+              Action: sqs:SendMessage
+              Resource: !GetAtt SqsCl.Arn
+              Condition:
+                ArnEquals:
+                  aws:SourceArn: !Ref AppointmentTopic
+
+    SqsConfirmationPolicy:
+      Type: AWS::SQS::QueuePolicy
+      Properties:
+        Queues:
+          - !Ref SqsConfirmation
+        PolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Principal:
+                Service: events.amazonaws.com
+              Action: sqs:SendMessage
+              Resource: !GetAtt SqsConfirmation.Arn
+              Condition:
+                ArnEquals:
+                  aws:SourceArn: !GetAtt ConfirmationRule.Arn
+
+    # ------------------------------------------------------------------
+    # Suscripciones SNS -> SQS_PE / SQS_CL, filtradas por countryISO
+    # ------------------------------------------------------------------
+    SnsToSqsPeSubscription:
+      Type: AWS::SNS::Subscription
+      Properties:
+        TopicArn: !Ref AppointmentTopic
+        Protocol: sqs
+        Endpoint: !GetAtt SqsPe.Arn
+        RawMessageDelivery: true
+        FilterPolicy:
+          countryISO: ["PE"]
+
+    SnsToSqsClSubscription:
+      Type: AWS::SNS::Subscription
+      Properties:
+        TopicArn: !Ref AppointmentTopic
+        Protocol: sqs
+        Endpoint: !GetAtt SqsCl.Arn
+        RawMessageDelivery: true
+        FilterPolicy:
+          countryISO: ["CL"]
+
+    # ------------------------------------------------------------------
+    # EventBridge: enruta la confirmación al SQS de confirmación
+    # ------------------------------------------------------------------
+    ConfirmationRule:
+      Type: AWS::Events::Rule
+      Properties:
+        Name: appointment-confirmed-${self:provider.stage}
+        EventPattern:
+          source: ["medical-appointment-booking"]
+          detail-type: ["ScheduleConfirmed"]
+        Targets:
+          - Arn: !GetAtt SqsConfirmation.Arn
+            Id: SqsConfirmationTarget
+
+  Outputs:
+    ApiEndpoint:
+      Value: !Sub "https://${HttpApi}.execute-api.${aws:region}.amazonaws.com"
